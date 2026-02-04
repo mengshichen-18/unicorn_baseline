@@ -267,8 +267,8 @@ run_one() {
   echo "[OK] appended results for ${dataset_key} -> ${SUMMARY_MD} and ${SUMMARY_JSON}" | tee -a "${log_file}"
 }
 
-run_one "wikidbs_1218" "${WIKIDBS_ROOT}"
-run_one "santos_benchmark_1218" "${SANTOS_ROOT}"
+# run_one "wikidbs_1218" "${WIKIDBS_ROOT}"
+# run_one "santos_benchmark_1218" "${SANTOS_ROOT}"
 run_one "magellan_1218" "${MAGELLAN_ROOT}"
 
 echo "==============================" | tee -a "${LOGS_DIR}/run_${TS}.log"
