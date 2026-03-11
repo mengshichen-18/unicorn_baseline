@@ -1,6 +1,7 @@
 import torch
 import torch.nn as nn
 import json
+import numpy as np
 from unicorn.utils.utils import make_cuda
 from unicorn.dataprocess import dataformat
 
@@ -203,6 +204,75 @@ def evaluate_wo_moe(encoder, classifier, data_loader, args=None, flag=None, writ
     if all == 1:
         return f1, recall, acc
     return f1
+
+def get_scores_moe(encoder, moelayer, classifier, data_loader, args=None, index=-1):
+    """Collect softmax probabilities (class-1) and ground-truth labels."""
+    encoder.eval()
+    moelayer.eval()
+    classifier.eval()
+
+    all_scores = []
+    all_labels = []
+    softmax = nn.Softmax(dim=1)
+
+    for (reviews, mask, segment, labels, exm_id, task_id) in data_loader:
+        reviews = make_cuda(reviews)
+        mask = make_cuda(mask)
+        segment = make_cuda(segment)
+        labels = make_cuda(labels)
+
+        with torch.no_grad():
+            if args.model in ['distilbert', 'distilroberta']:
+                feat = encoder(reviews, mask)
+            else:
+                feat = encoder(reviews, mask, segment)
+            if index == -1:
+                if args.load_balance:
+                    moeoutput, _, _, _ = moelayer(feat)
+                else:
+                    moeoutput, _ = moelayer(feat)
+            else:
+                moeoutput, _ = moelayer(feat, gate_idx=index)
+            preds = classifier(moeoutput)
+            probs = softmax(preds)[:, 1]
+
+        all_scores.extend(probs.cpu().numpy().tolist())
+        all_labels.extend(labels.cpu().numpy().tolist())
+
+    return np.array(all_scores), np.array(all_labels)
+
+
+def metrics_at_threshold(y_true, y_score, threshold=0.5):
+    """Compute F1 / precision / recall / accuracy at a given threshold."""
+    y_pred = (y_score >= threshold).astype(np.int64)
+    tp = int(((y_pred == 1) & (y_true == 1)).sum())
+    fp = int(((y_pred == 1) & (y_true == 0)).sum())
+    fn = int(((y_pred == 0) & (y_true == 1)).sum())
+    tn = int(((y_pred == 0) & (y_true == 0)).sum())
+    div_safe = 1e-6
+    precision = tp / (tp + fp + div_safe)
+    recall = tp / (tp + fn + div_safe)
+    f1 = 2 * precision * recall / (precision + recall + div_safe)
+    acc = (tp + tn) / (tp + fp + fn + tn + div_safe)
+    return {"f1": f1, "precision": precision, "recall": recall, "accuracy": acc,
+            "tp": tp, "fp": fp, "fn": fn, "tn": tn}
+
+
+def find_best_threshold(y_true, y_score, thresholds=None):
+    """Search the threshold that maximises F1 on the given labels/scores.
+    Returns (best_threshold, best_f1).
+    """
+    if thresholds is None:
+        thresholds = np.arange(0.001, 1.0, 0.001)
+    best_thr = 0.5
+    best_f1 = -1.0
+    for thr in thresholds:
+        m = metrics_at_threshold(y_true, y_score, threshold=thr)
+        if m["f1"] > best_f1:
+            best_f1 = m["f1"]
+            best_thr = thr
+    return float(best_thr), float(best_f1)
+
 
 def calculate_hits_k(data, prob):
     n = len(data)

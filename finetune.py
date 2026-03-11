@@ -1,6 +1,7 @@
 
 from transformers import BertTokenizer, RobertaTokenizer, AutoTokenizer, DebertaTokenizer, XLNetTokenizer, DistilBertTokenizer
 import torch
+import time
 
 import random
 import csv
@@ -11,6 +12,7 @@ from unicorn.model.encoder import (BertEncoder, MPEncoder, DistilBertEncoder, Di
 from unicorn.model.matcher import Classifier, MOEClassifier
 from unicorn.model import moe
 from unicorn.trainer import pretrain, evaluate
+from unicorn.trainer.evaluate import get_scores_moe, find_best_threshold, metrics_at_threshold
 from unicorn.utils.utils import get_data, init_model
 from unicorn.dataprocess import predata
 from unicorn.utils import param
@@ -177,6 +179,9 @@ def main():
         if wmoe:
             moelayer = init_model(args, moelayer)
             
+    timing = {}
+    t0_data = time.time()
+
     train_sets = []
     test_sets = []
     valid_sets = []
@@ -212,7 +217,7 @@ def main():
         test_data_loaders = []
         for i in range(len(train_sets)):
             fea = predata.convert_examples_to_features([ [x[0]+" [SEP] "+x[1]] for x in train_sets[i] ], [int(x[2]) for x in train_sets[i]], args.max_seq_length, tokenizer)
-            train_data_loaders.append(predata.convert_fea_to_tensor(fea, args.batch_size, do_train=1))
+            train_data_loaders.append(predata.convert_fea_to_tensor(fea, args.batch_size, do_train=1, seed=args.train_seed))
         for i in range(len(test_sets)):
             fea = predata.convert_examples_to_features([ [x[0]+" [SEP] "+x[1]] for x in test_sets[i] ], [int(x[2]) for x in test_sets[i]], args.max_seq_length, tokenizer)
             test_data_loaders.append(predata.convert_fea_to_tensor(fea, args.batch_size, do_train=0))
@@ -222,7 +227,14 @@ def main():
         print("train datasets num: ",len(train_data_loaders))
         print("test datasets num: ",len(test_data_loaders))
         print("valid datasets num: ",len(valid_data_loaders))
+
+        timing['data_loading'] = time.time() - t0_data
+        print(f"[TIMING] data_loading: {timing['data_loading']:.2f}s")
+
+        t0_train = time.time()
         encoder, moelayer, classifiers = pretrain.train_moe(args, encoder, moelayer, classifiers, train_data_loaders, valid_data_loaders, train_metrics)
+        timing['training'] = time.time() - t0_train
+        print(f"[TIMING] training: {timing['training']:.2f}s")
     
     if args.shuffle:
         for p in args.train_dataset_path.split(" "):
@@ -255,7 +267,7 @@ def main():
         test_data_loaders = []
         for i in range(len(train_sets)):
             fea = predata.convert_examples_to_features([ [x[0]+" [SEP] "+x[1]] for x in train_sets[i] ], [int(x[2]) for x in train_sets[i]], args.max_seq_length, tokenizer)
-            train_data_loaders.extend(predata.convert_fea_to_tensor(fea, args.batch_size, do_train=1))
+            train_data_loaders.extend(predata.convert_fea_to_tensor(fea, args.batch_size, do_train=1, seed=args.train_seed))
         for i in range(len(test_sets)):
             fea = predata.convert_examples_to_features([ [x[0]+" [SEP] "+x[1]] for x in test_sets[i] ], [int(x[2]) for x in test_sets[i]], args.max_seq_length, tokenizer)
             test_data_loaders.append(predata.convert_fea_to_tensor(fea, args.batch_size, do_train=0))
@@ -265,23 +277,60 @@ def main():
         print("train datasets num: ",len(train_data_loaders))
         print("test datasets num: ",len(test_data_loaders))
         print("valid datasets num: ",len(valid_data_loaders))
-        encoder, moelayer, classifiers = pretrain.train_moe(args, encoder, moelayer, classifiers, [train_data_loaders], valid_data_loaders, train_metrics)
 
+        timing['data_loading'] = time.time() - t0_data
+        print(f"[TIMING] data_loading: {timing['data_loading']:.2f}s")
+
+        t0_train = time.time()
+        encoder, moelayer, classifiers = pretrain.train_moe(args, encoder, moelayer, classifiers, [train_data_loaders], valid_data_loaders, train_metrics)
+        timing['training'] = time.time() - t0_train
+        print(f"[TIMING] training: {timing['training']:.2f}s")
+
+    t0_threshold = time.time()
     print("test datasets num: ",len(test_data_loaders))
     f1s = []
     recalls = []
     accs = []
+    f1s_default = []
+    best_thresholds = []
     for k in range(len(test_data_loaders)):
         print("test datasets : ",k+1)
-        if test_metrics[k]=='hit': # for EA
+        if test_metrics[k]=='hit':
             prob = evaluate.evaluate_moe(encoder, moelayer, classifiers, test_data_loaders[k], args=args, flag="get_prob", prob_name="prob.json")
             evaluate.calculate_hits_k(test_sets[k], prob)
         else:
-            f1, recall, acc = evaluate.evaluate_moe(encoder, moelayer, classifiers, test_data_loaders[k], args=args, all=1)
-            f1s.append(f1)
-            recalls.append(recall)
-            accs.append(acc)
-    print("F1: ", f1s)
+            best_thr = 0.5
+            if k < len(valid_data_loaders):
+                val_scores, val_labels = get_scores_moe(encoder, moelayer, classifiers, valid_data_loaders[k], args=args)
+                best_thr, best_val_f1 = find_best_threshold(val_labels, val_scores)
+                val_m_default = metrics_at_threshold(val_labels, val_scores, threshold=0.5)
+                print(f"[Task {k+1}] Best threshold on val: {best_thr:.3f} (Val F1: {best_val_f1:.4f}, Val F1@0.5: {val_m_default['f1']:.4f})")
+            else:
+                print(f"[Task {k+1}] No valid data, using default threshold 0.5")
+            best_thresholds.append(best_thr)
+
+            test_scores, test_labels = get_scores_moe(encoder, moelayer, classifiers, test_data_loaders[k], args=args)
+            test_m = metrics_at_threshold(test_labels, test_scores, threshold=best_thr)
+            test_m_default = metrics_at_threshold(test_labels, test_scores, threshold=0.5)
+
+            print(f"[Task {k+1}] Test Metrics (threshold={best_thr:.3f}): F1={test_m['f1']:.4f} P={test_m['precision']:.4f} R={test_m['recall']:.4f} Acc={test_m['accuracy']:.4f}")
+            print(f"[Task {k+1}] Test Metrics (threshold=0.5):   F1={test_m_default['f1']:.4f} P={test_m_default['precision']:.4f} R={test_m_default['recall']:.4f} Acc={test_m_default['accuracy']:.4f}")
+
+            f1s.append(test_m['f1'])
+            recalls.append(test_m['recall'])
+            accs.append(test_m['accuracy'])
+            f1s_default.append(test_m_default['f1'])
+
+    timing['threshold_search_and_test'] = time.time() - t0_threshold
+    print(f"[TIMING] threshold_search_and_test: {timing['threshold_search_and_test']:.2f}s")
+
+    timing['total'] = timing.get('data_loading', 0) + timing.get('training', 0) + timing['threshold_search_and_test']
+    print(f"[TIMING] total: {timing['total']:.2f}s")
+    print(f"[TIMING_JSON] {timing}")
+
+    print("Best Thresholds: ", best_thresholds)
+    print("F1 (best threshold): ", f1s)
+    print("F1 (default 0.5):    ", f1s_default)
     print("Recall: ", recalls)
     print("ACC.", accs)
                 

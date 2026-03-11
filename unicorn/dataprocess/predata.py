@@ -13,7 +13,7 @@ class InputFeatures(object):
         self.task_id = task_id
 
 
-def convert_fea_to_tensor(features_list, batch_size, do_train):
+def convert_fea_to_tensor(features_list, batch_size, do_train, seed=None):
     features = [x[0] for x in features_list]
 
     all_input_ids = torch.tensor([f.input_ids for f in features], dtype=torch.long)
@@ -31,7 +31,11 @@ def convert_fea_to_tensor(features_list, batch_size, do_train):
         dataloader = DataLoader(dataset, sampler=sampler, batch_size=batch_size)
     else:
         sampler = RandomSampler(dataset)
-        dataloader = DataLoader(dataset, sampler=sampler, batch_size=batch_size, drop_last=True)
+        # Use generator for reproducible training (fixes schema_matching F1 variance)
+        loader_kw = dict(sampler=sampler, batch_size=batch_size, drop_last=True)
+        if seed is not None:
+            loader_kw["generator"] = torch.Generator().manual_seed(seed)
+        dataloader = DataLoader(dataset, **loader_kw)
     return dataloader
 
 

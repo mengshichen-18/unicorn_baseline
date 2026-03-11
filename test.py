@@ -1,6 +1,7 @@
 
 from transformers import BertTokenizer, RobertaTokenizer, AutoTokenizer, DebertaTokenizer, XLNetTokenizer, DistilBertTokenizer
 import torch
+import time
 
 import random
 import csv
@@ -11,6 +12,7 @@ from unicorn.model.encoder import (BertEncoder, MPEncoder, DistilBertEncoder, Di
 from unicorn.model.matcher import Classifier, MOEClassifier
 from unicorn.model.moe import MoEModule
 from unicorn.trainer import evaluate
+from unicorn.trainer.evaluate import get_scores_moe, find_best_threshold, metrics_at_threshold
 from unicorn.utils.utils import get_data, init_model
 from unicorn.dataprocess import predata
 from unicorn.utils import param
@@ -90,7 +92,9 @@ def parse_arguments():
     parser.add_argument('--load_balance', type=int, default=0, help="")
     
     parser.add_argument('--dataset_path', type=str, default=None,
-                        help="Specify dataset path")
+                        help="Specify test dataset path")
+    parser.add_argument('--valid_dataset_path', type=str, default=None,
+                        help="Specify valid dataset path (for threshold search)")
     parser.add_argument('--test_metrics', type=str, default=None,
                         help="Metric for test dataset")
     
@@ -115,6 +119,9 @@ def main():
     print("batch_size: " + str(args.batch_size))
     set_seed(args.train_seed)
 
+    timing = {}
+
+    t0_model = time.time()
     if args.model in ['roberta', 'distilroberta']:
         tokenizer = RobertaTokenizer.from_pretrained('roberta-base')
     if args.model == 'bert':
@@ -167,8 +174,24 @@ def main():
         classifiers = init_model(args, classifiers)
         if args.wmoe:
             moelayer = init_model(args, moelayer)
+    timing['model_loading'] = time.time() - t0_model
+    print(f"[TIMING] model_loading: {timing['model_loading']:.2f}s")
 
-            
+    t0_data = time.time()
+    # --- load valid data (for threshold search) ---
+    valid_sets = []
+    valid_data_loaders = []
+    if args.valid_dataset_path:
+        for p in args.valid_dataset_path.split(" "):
+            print("valid data path: ", p)
+            valid_sets.append(get_data(p))
+        for i in range(len(valid_sets)):
+            print("valid dataset ", i+1)
+            fea = predata.convert_examples_to_features([ [x[0]+" [SEP] "+x[1]] for x in valid_sets[i] ], [int(x[2]) for x in valid_sets[i]], args.max_seq_length, tokenizer)
+            valid_data_loaders.append(predata.convert_fea_to_tensor(fea, args.batch_size, do_train=0))
+        print("valid datasets num: ", len(valid_data_loaders))
+
+    # --- load test data ---
     test_sets = []
     for p in args.dataset_path.split(" "):
         print("test data path: ", p)
@@ -179,7 +202,6 @@ def main():
     else:
         test_metrics = args.test_metrics.split(" ")
 
-
     test_data_loaders = []
     for i in range(len(test_sets)):
         print("test dataset ", i+1)
@@ -187,21 +209,53 @@ def main():
         test_data_loaders.append(predata.convert_fea_to_tensor(fea, args.batch_size, do_train=0))
 
     print("test datasets num: ",len(test_data_loaders))
+    timing['data_loading'] = time.time() - t0_data
+    print(f"[TIMING] data_loading: {timing['data_loading']:.2f}s")
 
+    t0_eval = time.time()
     f1s = []
     recalls = []
     accs = []
+    f1s_default = []
+    best_thresholds = []
     for k in range(len(test_data_loaders)):
         print("test datasets : ",k+1)
-        if test_metrics[k]=='hit': # for EA
+        if test_metrics[k]=='hit':
             prob = evaluate.evaluate_moe(encoder, moelayer, classifiers, test_data_loaders[k], args=args, flag="get_prob", prob_name="prob.json")
             evaluate.calculate_hits_k(test_sets[k], prob)
         else:
-            f1, recall, acc = evaluate.evaluate_moe(encoder, moelayer, classifiers, test_data_loaders[k], args=args, all=1)
-            f1s.append(f1)
-            recalls.append(recall)
-            accs.append(acc)
-    print("F1: ", f1s)
+            best_thr = 0.5
+            if k < len(valid_data_loaders):
+                val_scores, val_labels = get_scores_moe(encoder, moelayer, classifiers, valid_data_loaders[k], args=args)
+                best_thr, best_val_f1 = find_best_threshold(val_labels, val_scores)
+                val_m_default = metrics_at_threshold(val_labels, val_scores, threshold=0.5)
+                print(f"[Task {k+1}] Best threshold on val: {best_thr:.3f} (Val F1: {best_val_f1:.4f}, Val F1@0.5: {val_m_default['f1']:.4f})")
+            else:
+                print(f"[Task {k+1}] No valid data, using default threshold 0.5")
+            best_thresholds.append(best_thr)
+
+            test_scores, test_labels = get_scores_moe(encoder, moelayer, classifiers, test_data_loaders[k], args=args)
+            test_m = metrics_at_threshold(test_labels, test_scores, threshold=best_thr)
+            test_m_default = metrics_at_threshold(test_labels, test_scores, threshold=0.5)
+
+            print(f"[Task {k+1}] Test Metrics (threshold={best_thr:.3f}): F1={test_m['f1']:.4f} P={test_m['precision']:.4f} R={test_m['recall']:.4f} Acc={test_m['accuracy']:.4f}")
+            print(f"[Task {k+1}] Test Metrics (threshold=0.5):   F1={test_m_default['f1']:.4f} P={test_m_default['precision']:.4f} R={test_m_default['recall']:.4f} Acc={test_m_default['accuracy']:.4f}")
+
+            f1s.append(test_m['f1'])
+            recalls.append(test_m['recall'])
+            accs.append(test_m['accuracy'])
+            f1s_default.append(test_m_default['f1'])
+
+    timing['threshold_search_and_test'] = time.time() - t0_eval
+    print(f"[TIMING] threshold_search_and_test: {timing['threshold_search_and_test']:.2f}s")
+
+    timing['total'] = timing['model_loading'] + timing['data_loading'] + timing['threshold_search_and_test']
+    print(f"[TIMING] total: {timing['total']:.2f}s")
+    print(f"[TIMING_JSON] {timing}")
+
+    print("Best Thresholds: ", best_thresholds)
+    print("F1 (best threshold): ", f1s)
+    print("F1 (default 0.5):    ", f1s_default)
     print("Recall: ", recalls)
     print("ACC.", accs)
                 

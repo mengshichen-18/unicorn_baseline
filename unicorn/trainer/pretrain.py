@@ -95,9 +95,12 @@ def train_moe(args, encoder, moelayer, classifiers,
                     avg_valid.append(recall)
                 if metrics[k]=='acc' or metrics[k]=='hit':
                     avg_valid.append(acc)
-            if np.mean(avg_valid) > bestf1:
+            # Use max (not mean) so we save when any task improves; avoids saving early
+            # checkpoint when entity collapses but schema reaches 0.94 (wikidbs)
+            score = np.max(avg_valid) if len(avg_valid) > 1 else avg_valid[0]
+            if score > bestf1:
                 print("best epoch number: ",epoch)
-                bestf1 = np.mean(avg_valid)
+                bestf1 = score
 
                 best_encoder = copy.deepcopy(encoder)
                 best_moelayer = copy.deepcopy(moelayer)
