@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "${SCRIPT_DIR}"
+COMMON_ROOT="/home/zongze/mengshichen_projects/baseline_common"
+PROFILE_HELPERS="${COMMON_ROOT}/profiling_helpers.sh"
+PROFILE_AGGREGATE="${COMMON_ROOT}/profiling_aggregate.py"
+
 # ============================================================
 # run_0311.sh — Train Unicorn on wikidbs/santos/magellan
 #
@@ -42,6 +48,10 @@ NUM_RUNS="${NUM_RUNS:-1}"
 TRAIN_SEED="${TRAIN_SEED:-42}"
 
 DO_CONVERT="${DO_CONVERT:-auto}"
+STRICT_EVAL="${STRICT_EVAL:-1}"
+PROFILE="${PROFILE:-0}"
+PROFILE_INTERVAL_SEC="${PROFILE_INTERVAL_SEC:-1.0}"
+PROFILE_OUT="${PROFILE_OUT:-}"
 
 # 数据集选择：all | wikidbs,santos,magellan 或任意子集
 DATASETS="${DATASETS:-all}"
@@ -50,13 +60,18 @@ WIKIDBS_ROOT="${WIKIDBS_ROOT:-/home/mengshi/table_quality/datasets_joint_discove
 SANTOS_ROOT="${SANTOS_ROOT:-/home/mengshi/table_quality/datasets_joint_discovery_integration/santos_benchmark_1218}"
 MAGELLAN_ROOT="${MAGELLAN_ROOT:-/home/mengshi/table_quality/datasets_joint_discovery_integration/magellan_1218}"
 
+if [[ -f "${PROFILE_HELPERS}" ]]; then
+  # shellcheck disable=SC1090
+  source "${PROFILE_HELPERS}"
+fi
+
 mkdir -p "${RESULTS_DIR}" "${LOGS_DIR}"
 SUMMARY_MD="${RESULTS_DIR}/summary_${TS}.md"
 SUMMARY_JSON="${RESULTS_DIR}/summary_${TS}.json"
 
 cat > "${SUMMARY_MD}" <<'MD'
-| Dataset | Run | Task | Threshold | Accuracy | Precision | Recall | F1 | F1@0.5 |
-| ------- | ---:| ---- | ---------:| --------:| ---------:| ------:| ---:| ------:|
+| Dataset | Run | Task | Threshold | Accuracy | Precision | Recall | F1 | AUC | F1@0.5 |
+| ------- | ---:| ---- | ---------:| --------:| ---------:| ------:| ---:| ---:| ------:|
 MD
 "${PYTHON}" - <<PY
 import json
@@ -71,7 +86,8 @@ append_results_from_log() {
   local dataset_name="$1"
   local log_file="$2"
   local run_idx="$3"
-  "${PYTHON}" - "${dataset_name}" "${log_file}" "${SUMMARY_MD}" "${SUMMARY_JSON}" "${TASKS}" "${run_idx}" <<'PY'
+  local profiling_json="${4:-}"
+  "${PYTHON}" - "${dataset_name}" "${log_file}" "${SUMMARY_MD}" "${SUMMARY_JSON}" "${TASKS}" "${run_idx}" "${profiling_json}" "${STRICT_EVAL}" <<'PY'
 import ast, json, re, sys
 from pathlib import Path
 
@@ -81,6 +97,8 @@ summary_md   = Path(sys.argv[3])
 summary_json = Path(sys.argv[4])
 tasks     = [t for t in sys.argv[5].split() if t]
 run_idx   = int(sys.argv[6])
+profiling_path = Path(sys.argv[7]) if len(sys.argv) > 7 and sys.argv[7] else None
+strict_enabled = len(sys.argv) > 8 and sys.argv[8] == "1"
 
 text = log_path.read_text(encoding="utf-8", errors="ignore")
 
@@ -110,8 +128,29 @@ except SystemExit:
     best_thresholds = [None] * len(f1s)
 recalls = find_last_list("Recall:")
 accs    = find_last_list("ACC.")
+try:
+    aucs = find_last_list("AUC.")
+except SystemExit:
+    aucs = [None] * len(f1s)
 
 timing_finetune = find_last_dict("[TIMING_JSON]") or {}
+
+strict_payload = None
+strict_hits = re.findall(r"^\[STRICT_EVAL_JSON\]\s*(\{.*\})\s*$", text, flags=re.M)
+for blob in reversed(strict_hits):
+    try:
+        strict_payload = json.loads(blob)
+        break
+    except Exception:
+        continue
+
+strict_rows = []
+if isinstance(strict_payload, dict):
+    tasks_payload = strict_payload.get("tasks")
+    if isinstance(tasks_payload, list):
+        for item in tasks_payload:
+            if isinstance(item, dict):
+                strict_rows.append(item)
 
 if not (len(f1s) == len(recalls) == len(accs) == len(tasks)):
     raise SystemExit(
@@ -133,12 +172,53 @@ for i, (task, f1, r, acc) in enumerate(zip(tasks, f1s, recalls, accs)):
     p   = safe_precision(f1, r)
     thr    = float(best_thresholds[i]) if best_thresholds[i] is not None else None
     f1_def = float(f1s_default[i])     if f1s_default[i] is not None else None
+    strict_eval = strict_rows[i] if i < len(strict_rows) else None
+    auc = None
+    if strict_eval is not None:
+        tm = strict_eval.get("test_metrics", {}) if isinstance(strict_eval, dict) else {}
+        if isinstance(tm, dict) and tm.get("auc") is not None:
+            try:
+                auc = float(tm.get("auc"))
+            except Exception:
+                auc = None
+    if auc is None and i < len(aucs) and aucs[i] is not None:
+        try:
+            auc = float(aucs[i])
+        except Exception:
+            auc = None
+    if strict_eval is None:
+        strict_eval = {
+            "enabled": bool(strict_enabled),
+            "threshold_source": "validate",
+            "threshold": thr if thr is not None else 0.5,
+            "valid_metrics": {},
+            "test_metrics": {
+                "f1": f1,
+                "precision": None if p is None else float(p),
+                "recall": r,
+                "accuracy": acc,
+                "auc": auc,
+            },
+            "coverage": {"valid_total": 0, "valid_used": 0, "test_total": 0, "test_used": 0},
+            "skipped": {"valid": 0, "test": 0},
+            "failed": {"valid": 0, "test": 0},
+        }
     rows.append({
         "dataset": dataset, "run": run_idx, "task": task,
         "threshold": thr, "accuracy": acc, "precision": p,
-        "recall": r, "f1": f1, "f1_default": f1_def,
+        "recall": r, "f1": f1, "auc": auc, "f1_default": f1_def,
+        "F1": f1, "Accuracy": acc, "Precision": p, "Recall": r, "AUC": auc,
         "timing": timing_finetune,
+        "strict_eval": strict_eval,
     })
+
+if profiling_path and profiling_path.exists():
+    try:
+        profiling = json.loads(profiling_path.read_text(encoding="utf-8"))
+    except Exception:
+        profiling = {}
+    for row in rows:
+        row["profiling"] = profiling
 
 existing = json.loads(summary_json.read_text(encoding="utf-8"))
 existing.extend(rows)
@@ -148,11 +228,12 @@ with summary_md.open("a", encoding="utf-8") as f:
     for row in rows:
         p_str   = "-" if row["precision"]  is None else f"{row['precision']:.4f}"
         thr_str = "-" if row["threshold"]  is None else f"{row['threshold']:.3f}"
+        auc_str = "-" if row["auc"] is None else f"{row['auc']:.4f}"
         f1d_str = "-" if row["f1_default"] is None else f"{row['f1_default']:.4f}"
         f.write(
             f"| {row['dataset']} | {row['run']} | {row['task']} | {thr_str}"
             f" | {row['accuracy']:.4f} | {p_str} | {row['recall']:.4f}"
-            f" | {row['f1']:.4f} | {f1d_str} |\n"
+            f" | {row['f1']:.4f} | {auc_str} | {f1d_str} |\n"
         )
 PY
 }
@@ -167,6 +248,8 @@ run_one() {
   local out_dir="${OUT_BASE}/${dataset_key}_unicorn"
   local ckpt_name="${dataset_key}_${CKPT_NAME}_${TS}_run${run_idx}"
   local log_file="${LOGS_DIR}/${dataset_key}_${TS}_run${run_idx}.log"
+  local profile_dir="${PROFILE_OUT:-${RESULTS_DIR}/profiling/${dataset_key}}"
+  local profile_json=""
 
   echo "==============================" | tee -a "${log_file}"
   echo "[DATASET] ${dataset_key}  [RUN] ${run_idx}/${NUM_RUNS}" | tee -a "${log_file}"
@@ -191,6 +274,11 @@ run_one() {
       fi
     done
   done
+
+  if [[ "${PROFILE}" == "1" && "$(type -t baseline_profile_start || true)" == "function" ]]; then
+    mkdir -p "${profile_dir}"
+    baseline_profile_start "${profile_dir}" "${dataset_key}_${TS}_run${run_idx}"
+  fi
 
   # ---- [1/3] Convert ----
   echo "------------------------------" | tee -a "${log_file}"
@@ -219,7 +307,7 @@ run_one() {
   fi
 
   if [[ "${need_convert}" == "1" ]]; then
-    "${PYTHON}" convert_wikidbs_1218.py \
+    "${PYTHON}" "${SCRIPT_DIR}/convert_wikidbs_1218.py" \
       --dataset-root "${dataset_root}" \
       --out-dir "${out_dir}" \
       --tasks "${TASKS}" \
@@ -246,7 +334,7 @@ run_one() {
   echo "[2/3] Finetune" | tee -a "${log_file}"
   local t_finetune_start=${SECONDS}
   if [[ "${LOAD_PRETRAIN}" == "1" ]]; then
-    "${PYTHON}" finetune.py \
+    "${PYTHON}" "${SCRIPT_DIR}/finetune.py" \
       --load --ckpt "${PRETRAIN_CKPT}" \
       --train_seed "${TRAIN_SEED}" \
       --model "${MODEL}" \
@@ -260,7 +348,7 @@ run_one() {
       --train_metrics "${metrics[*]}" \
       --test_metrics "${metrics[*]}" 2>&1 | tee -a "${log_file}"
   else
-    "${PYTHON}" finetune.py \
+    "${PYTHON}" "${SCRIPT_DIR}/finetune.py" \
       --train_seed "${TRAIN_SEED}" \
       --model "${MODEL}" \
       --modelname "${ckpt_name}" \
@@ -280,7 +368,7 @@ run_one() {
   echo "------------------------------" | tee -a "${log_file}"
   echo "[3/3] Reload checkpoint + test" | tee -a "${log_file}"
   local t_test_start=${SECONDS}
-  "${PYTHON}" test.py \
+  "${PYTHON}" "${SCRIPT_DIR}/test.py" \
     --load --ckpt "${ckpt_name}" \
     --train_seed "${TRAIN_SEED}" \
     --model "${MODEL}" \
@@ -288,14 +376,31 @@ run_one() {
     --max_seq_length "${MAX_SEQ_LENGTH}" \
     --dataset_path "${test_paths[*]}" \
     --valid_dataset_path "${valid_paths[*]}" \
-    --test_metrics "${metrics[*]}" 2>&1 | tee -a "${log_file}"
+    --test_metrics "${metrics[*]}" \
+    $([[ "${STRICT_EVAL}" == "1" ]] && echo --strict-eval || echo --no-strict-eval) \
+    2>&1 | tee -a "${log_file}"
   local t_test=$(( SECONDS - t_test_start ))
   echo "[SHELL_TIMING] test: ${t_test}s" | tee -a "${log_file}"
 
   local t_total=$(( t_convert + t_finetune + t_test ))
   echo "[SHELL_TIMING] total: ${t_total}s  (convert=${t_convert}s finetune=${t_finetune}s test=${t_test}s)" | tee -a "${log_file}"
 
-  append_results_from_log "${dataset_key}" "${log_file}" "${run_idx}"
+  if [[ "${PROFILE}" == "1" && "$(type -t baseline_profile_stop || true)" == "function" ]]; then
+    stage_json="$(printf '{"convert": %d, "finetune": %d, "test": %d, "total": %d}' "${t_convert}" "${t_finetune}" "${t_test}" "${t_total}")"
+    profile_json="$(baseline_profile_stop "${stage_json}")"
+  fi
+
+  append_results_from_log "${dataset_key}" "${log_file}" "${run_idx}" "${profile_json}"
+
+  if [[ -n "${profile_json}" && -f "${profile_json}" && -f "${PROFILE_AGGREGATE}" ]]; then
+    "${PYTHON}" "${PROFILE_AGGREGATE}" \
+      --baseline "unicorn" \
+      --dataset "${dataset_key}" \
+      --run-id "${TS}_run${run_idx}_seed${TRAIN_SEED}" \
+      --profiling-json "${profile_json}" \
+      --summary-json "${SUMMARY_JSON}" >/dev/null 2>&1 || true
+  fi
+
   echo "[OK] appended results for ${dataset_key} run=${run_idx} -> ${SUMMARY_MD} and ${SUMMARY_JSON}" | tee -a "${log_file}"
 }
 
@@ -408,8 +513,8 @@ lines = []
 lines.append(f"# Unicorn Results — {num_runs} run(s)\n\n")
 
 lines.append("## Metrics (mean ± std)\n\n")
-lines.append("| Dataset | Task | Threshold | F1 | F1@0.5 | Precision | Recall | Accuracy |\n")
-lines.append("| ------- | ---- | ---------:| ---:| ------:| ---------:| ------:| --------:|\n")
+lines.append("| Dataset | Task | Threshold | F1 | F1@0.5 | Precision | Recall | Accuracy | AUC |\n")
+lines.append("| ------- | ---- | ---------:| ---:| ------:| ---------:| ------:| --------:| ---:|\n")
 
 for (dataset, task), group in sorted(groups.items()):
     f1_m, f1_s = mean_std([r["f1"] for r in group])
@@ -417,13 +522,14 @@ for (dataset, task), group in sorted(groups.items()):
     p_m, p_s = mean_std([r.get("precision") for r in group])
     r_m, r_s = mean_std([r["recall"] for r in group])
     a_m, a_s = mean_std([r["accuracy"] for r in group])
+    auc_m, auc_s = mean_std([r.get("auc") for r in group])
     thr_m, thr_s = mean_std([r.get("threshold") for r in group])
 
     thr_str = fmt(thr_m, thr_s)
     lines.append(
         f"| {dataset} | {task} | {thr_str}"
         f" | {fmt(f1_m, f1_s)} | {fmt(f1d_m, f1d_s)}"
-        f" | {fmt(p_m, p_s)} | {fmt(r_m, r_s)} | {fmt(a_m, a_s)} |\n"
+        f" | {fmt(p_m, p_s)} | {fmt(r_m, r_s)} | {fmt(a_m, a_s)} | {fmt(auc_m, auc_s)} |\n"
     )
 
 lines.append("\n## Timing (seconds, mean ± std)\n\n")
@@ -443,16 +549,17 @@ for (dataset, task), group in sorted(groups.items()):
     )
 
 lines.append("\n## Per-run Detail\n\n")
-lines.append("| Dataset | Run | Task | Threshold | F1 | F1@0.5 | Precision | Recall | Accuracy |\n")
-lines.append("| ------- | ---:| ---- | ---------:| ---:| ------:| ---------:| ------:| --------:|\n")
+lines.append("| Dataset | Run | Task | Threshold | F1 | F1@0.5 | Precision | Recall | Accuracy | AUC |\n")
+lines.append("| ------- | ---:| ---- | ---------:| ---:| ------:| ---------:| ------:| --------:| ---:|\n")
 for r in sorted(rows, key=lambda x: (x["dataset"], x.get("run", 0), x["task"])):
     p_str   = "-" if r.get("precision")  is None else f"{r['precision']:.4f}"
     thr_str = "-" if r.get("threshold")  is None else f"{r['threshold']:.3f}"
+    auc_str = "-" if r.get("auc") is None else f"{r['auc']:.4f}"
     f1d_str = "-" if r.get("f1_default") is None else f"{r['f1_default']:.4f}"
     lines.append(
         f"| {r['dataset']} | {r.get('run', '-')} | {r['task']} | {thr_str}"
         f" | {r['f1']:.4f} | {f1d_str} | {p_str} | {r['recall']:.4f}"
-        f" | {r['accuracy']:.4f} |\n"
+        f" | {r['accuracy']:.4f} | {auc_str} |\n"
     )
 
 aggregate_md.write_text("".join(lines), encoding="utf-8")

@@ -4,6 +4,10 @@ import json
 import numpy as np
 from unicorn.utils.utils import make_cuda
 from unicorn.dataprocess import dataformat
+try:
+    from sklearn.metrics import roc_auc_score
+except Exception:  # pragma: no cover - optional dependency guard
+    roc_auc_score = None
 
 
 def evaluate_moe(encoder, moelayer, classifier, data_loader, args=None, index=-1, flag=None, write=False, prob_name=None, all=None):
@@ -254,8 +258,14 @@ def metrics_at_threshold(y_true, y_score, threshold=0.5):
     recall = tp / (tp + fn + div_safe)
     f1 = 2 * precision * recall / (precision + recall + div_safe)
     acc = (tp + tn) / (tp + fp + fn + tn + div_safe)
+    auc = 0.0
+    if roc_auc_score is not None and y_true.size > 0 and np.unique(y_true).size > 1:
+        try:
+            auc = float(roc_auc_score(y_true, y_score))
+        except Exception:
+            auc = 0.0
     return {"f1": f1, "precision": precision, "recall": recall, "accuracy": acc,
-            "tp": tp, "fp": fp, "fn": fn, "tn": tn}
+            "auc": auc, "tp": tp, "fp": fp, "fn": fn, "tn": tn}
 
 
 def find_best_threshold(y_true, y_score, thresholds=None):
@@ -297,4 +307,3 @@ def calculate_hits_k(data, prob):
     print("source_num : ", source_num)
     print("Hit@1 : ", k1/source_num)
     print("Hit@10 : ", k10/source_num)
-

@@ -2,6 +2,7 @@
 from transformers import BertTokenizer, RobertaTokenizer, AutoTokenizer, DebertaTokenizer, XLNetTokenizer, DistilBertTokenizer
 import torch
 import time
+import json
 
 import random
 import csv
@@ -97,6 +98,8 @@ def parse_arguments():
                         help="Specify valid dataset path (for threshold search)")
     parser.add_argument('--test_metrics', type=str, default=None,
                         help="Metric for test dataset")
+    parser.add_argument('--strict-eval', dest='strict_eval', action='store_true', default=True)
+    parser.add_argument('--no-strict-eval', dest='strict_eval', action='store_false')
     
     
     return parser.parse_args()
@@ -216,8 +219,10 @@ def main():
     f1s = []
     recalls = []
     accs = []
+    aucs = []
     f1s_default = []
     best_thresholds = []
+    strict_eval_rows = []
     for k in range(len(test_data_loaders)):
         print("test datasets : ",k+1)
         if test_metrics[k]=='hit':
@@ -225,10 +230,16 @@ def main():
             evaluate.calculate_hits_k(test_sets[k], prob)
         else:
             best_thr = 0.5
+            val_m = {"f1": 0.0, "precision": 0.0, "recall": 0.0, "accuracy": 0.0, "auc": 0.0}
             if k < len(valid_data_loaders):
                 val_scores, val_labels = get_scores_moe(encoder, moelayer, classifiers, valid_data_loaders[k], args=args)
-                best_thr, best_val_f1 = find_best_threshold(val_labels, val_scores)
+                if args.strict_eval:
+                    best_thr, best_val_f1 = find_best_threshold(val_labels, val_scores)
+                else:
+                    best_thr = 0.5
+                    best_val_f1 = metrics_at_threshold(val_labels, val_scores, threshold=0.5)["f1"]
                 val_m_default = metrics_at_threshold(val_labels, val_scores, threshold=0.5)
+                val_m = metrics_at_threshold(val_labels, val_scores, threshold=best_thr)
                 print(f"[Task {k+1}] Best threshold on val: {best_thr:.3f} (Val F1: {best_val_f1:.4f}, Val F1@0.5: {val_m_default['f1']:.4f})")
             else:
                 print(f"[Task {k+1}] No valid data, using default threshold 0.5")
@@ -238,13 +249,58 @@ def main():
             test_m = metrics_at_threshold(test_labels, test_scores, threshold=best_thr)
             test_m_default = metrics_at_threshold(test_labels, test_scores, threshold=0.5)
 
-            print(f"[Task {k+1}] Test Metrics (threshold={best_thr:.3f}): F1={test_m['f1']:.4f} P={test_m['precision']:.4f} R={test_m['recall']:.4f} Acc={test_m['accuracy']:.4f}")
-            print(f"[Task {k+1}] Test Metrics (threshold=0.5):   F1={test_m_default['f1']:.4f} P={test_m_default['precision']:.4f} R={test_m_default['recall']:.4f} Acc={test_m_default['accuracy']:.4f}")
+            print(
+                f"[Task {k+1}] Test Metrics (threshold={best_thr:.3f}): "
+                f"F1={test_m['f1']:.4f} P={test_m['precision']:.4f} R={test_m['recall']:.4f} "
+                f"Acc={test_m['accuracy']:.4f} AUC={test_m['auc']:.4f}"
+            )
+            print(
+                f"[Task {k+1}] Test Metrics (threshold=0.5):   "
+                f"F1={test_m_default['f1']:.4f} P={test_m_default['precision']:.4f} R={test_m_default['recall']:.4f} "
+                f"Acc={test_m_default['accuracy']:.4f} AUC={test_m_default['auc']:.4f}"
+            )
 
             f1s.append(test_m['f1'])
             recalls.append(test_m['recall'])
             accs.append(test_m['accuracy'])
+            aucs.append(test_m['auc'])
             f1s_default.append(test_m_default['f1'])
+            valid_total = len(valid_sets[k]) if k < len(valid_sets) else 0
+            test_total = len(test_sets[k]) if k < len(test_sets) else len(test_labels)
+            valid_used = len(val_labels) if k < len(valid_data_loaders) else 0
+            test_used = len(test_labels)
+            strict_eval_rows.append(
+                {
+                    "enabled": bool(args.strict_eval),
+                    "threshold_source": "validate",
+                    "threshold": float(best_thr),
+                    "valid_metrics": {
+                        "f1": float(val_m["f1"]),
+                        "precision": float(val_m["precision"]),
+                        "recall": float(val_m["recall"]),
+                        "accuracy": float(val_m["accuracy"]),
+                        "auc": float(val_m.get("auc", 0.0)),
+                    },
+                    "test_metrics": {
+                        "f1": float(test_m["f1"]),
+                        "precision": float(test_m["precision"]),
+                        "recall": float(test_m["recall"]),
+                        "accuracy": float(test_m["accuracy"]),
+                        "auc": float(test_m.get("auc", 0.0)),
+                    },
+                    "coverage": {
+                        "valid_total": int(valid_total),
+                        "valid_used": int(valid_used),
+                        "test_total": int(test_total),
+                        "test_used": int(test_used),
+                    },
+                    "skipped": {
+                        "valid": int(max(0, valid_total - valid_used)),
+                        "test": int(max(0, test_total - test_used)),
+                    },
+                    "failed": {"valid": 0, "test": 0},
+                }
+            )
 
     timing['threshold_search_and_test'] = time.time() - t0_eval
     print(f"[TIMING] threshold_search_and_test: {timing['threshold_search_and_test']:.2f}s")
@@ -258,6 +314,8 @@ def main():
     print("F1 (default 0.5):    ", f1s_default)
     print("Recall: ", recalls)
     print("ACC.", accs)
+    print("AUC.", aucs)
+    print("[STRICT_EVAL_JSON] " + json.dumps({"enabled": bool(args.strict_eval), "tasks": strict_eval_rows}, ensure_ascii=False))
                 
                 
 

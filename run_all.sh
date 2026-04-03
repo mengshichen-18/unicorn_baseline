@@ -47,8 +47,12 @@ TASKS="${TASKS:-entity_matching schema_matching}"
 SPLITS="${SPLITS:-train valid test}"
 
 NUM_RUNS="${NUM_RUNS:-1}"
+TRAIN_SEED="${TRAIN_SEED:-42}"
 
 DO_CONVERT="${DO_CONVERT:-auto}"
+STRICT_EVAL="${STRICT_EVAL:-1}"
+PROFILE="${PROFILE:-0}"
+PROFILE_INTERVAL_SEC="${PROFILE_INTERVAL_SEC:-1.0}"
 
 WIKIDBS_ROOT="${WIKIDBS_ROOT:-/home/mengshi/table_quality/datasets_joint_discovery_integration/wikidbs_1218}"
 SANTOS_ROOT="${SANTOS_ROOT:-/home/mengshi/table_quality/datasets_joint_discovery_integration/santos_benchmark_1218}"
@@ -59,8 +63,8 @@ SUMMARY_MD="${RESULTS_DIR}/summary_${TS}.md"
 SUMMARY_JSON="${RESULTS_DIR}/summary_${TS}.json"
 
 cat > "${SUMMARY_MD}" <<'MD'
-| Dataset | Run | Task | Threshold | Accuracy | Precision | Recall | F1 | F1@0.5 |
-| ------- | ---:| ---- | ---------:| --------:| ---------:| ------:| ---:| ------:|
+| Dataset | Run | Task | Threshold | Accuracy | Precision | Recall | F1 | AUC | F1@0.5 |
+| ------- | ---:| ---- | ---------:| --------:| ---------:| ------:| ---:| ---:| ------:|
 MD
 "${PYTHON}" - <<PY
 import json
@@ -114,6 +118,10 @@ except SystemExit:
     best_thresholds = [None] * len(f1s)
 recalls = find_last_list("Recall:")
 accs    = find_last_list("ACC.")
+try:
+    aucs = find_last_list("AUC.")
+except SystemExit:
+    aucs = [None] * len(f1s)
 
 timing_finetune = find_last_dict("[TIMING_JSON]") or {}
 
@@ -137,10 +145,12 @@ for i, (task, f1, r, acc) in enumerate(zip(tasks, f1s, recalls, accs)):
     p   = safe_precision(f1, r)
     thr    = float(best_thresholds[i]) if best_thresholds[i] is not None else None
     f1_def = float(f1s_default[i])     if f1s_default[i] is not None else None
+    auc = float(aucs[i]) if i < len(aucs) and aucs[i] is not None else None
     rows.append({
         "dataset": dataset, "run": run_idx, "task": task,
         "threshold": thr, "accuracy": acc, "precision": p,
-        "recall": r, "f1": f1, "f1_default": f1_def,
+        "recall": r, "f1": f1, "auc": auc, "f1_default": f1_def,
+        "F1": f1, "Accuracy": acc, "Precision": p, "Recall": r, "AUC": auc,
         "timing": timing_finetune,
     })
 
@@ -152,11 +162,12 @@ with summary_md.open("a", encoding="utf-8") as f:
     for row in rows:
         p_str   = "-" if row["precision"]  is None else f"{row['precision']:.4f}"
         thr_str = "-" if row["threshold"]  is None else f"{row['threshold']:.3f}"
+        auc_str = "-" if row["auc"] is None else f"{row['auc']:.4f}"
         f1d_str = "-" if row["f1_default"] is None else f"{row['f1_default']:.4f}"
         f.write(
             f"| {row['dataset']} | {row['run']} | {row['task']} | {thr_str}"
             f" | {row['accuracy']:.4f} | {p_str} | {row['recall']:.4f}"
-            f" | {row['f1']:.4f} | {f1d_str} |\n"
+            f" | {row['f1']:.4f} | {auc_str} | {f1d_str} |\n"
         )
 PY
 }
@@ -252,6 +263,7 @@ run_one() {
   if [[ "${LOAD_PRETRAIN}" == "1" ]]; then
     "${PYTHON}" finetune.py \
       --load --ckpt "${PRETRAIN_CKPT}" \
+      --train_seed "${TRAIN_SEED}" \
       --model "${MODEL}" \
       --modelname "${ckpt_name}" \
       --pre_epochs "${EPOCHS}" \
@@ -264,6 +276,7 @@ run_one() {
       --test_metrics "${metrics[*]}" 2>&1 | tee -a "${log_file}"
   else
     "${PYTHON}" finetune.py \
+      --train_seed "${TRAIN_SEED}" \
       --model "${MODEL}" \
       --modelname "${ckpt_name}" \
       --pre_epochs "${EPOCHS}" \
@@ -284,12 +297,15 @@ run_one() {
   local t_test_start=${SECONDS}
   "${PYTHON}" test.py \
     --load --ckpt "${ckpt_name}" \
+    --train_seed "${TRAIN_SEED}" \
     --model "${MODEL}" \
     --batch_size "${BATCH_SIZE}" \
     --max_seq_length "${MAX_SEQ_LENGTH}" \
     --dataset_path "${test_paths[*]}" \
     --valid_dataset_path "${valid_paths[*]}" \
-    --test_metrics "${metrics[*]}" 2>&1 | tee -a "${log_file}"
+    --test_metrics "${metrics[*]}" \
+    $([[ "${STRICT_EVAL}" == "1" ]] && echo --strict-eval || echo --no-strict-eval) \
+    2>&1 | tee -a "${log_file}"
   local t_test=$(( SECONDS - t_test_start ))
   echo "[SHELL_TIMING] test: ${t_test}s" | tee -a "${log_file}"
 
@@ -306,8 +322,8 @@ run_one() {
 DATASETS_TO_RUN=()
 # Uncomment the datasets you want to run:
 DATASETS_TO_RUN+=("wikidbs_1218:${WIKIDBS_ROOT}")
-# DATASETS_TO_RUN+=("santos_benchmark_1218:${SANTOS_ROOT}")
-# DATASETS_TO_RUN+=("magellan_1218:${MAGELLAN_ROOT}")
+DATASETS_TO_RUN+=("santos_benchmark_1218:${SANTOS_ROOT}")
+DATASETS_TO_RUN+=("magellan_1218:${MAGELLAN_ROOT}")
 
 echo "========================================="
 echo " NUM_RUNS=${NUM_RUNS}  DATASETS=${#DATASETS_TO_RUN[@]}"
@@ -383,8 +399,8 @@ lines = []
 lines.append(f"# Unicorn Results — {num_runs} run(s)\n\n")
 
 lines.append("## Metrics (mean ± std)\n\n")
-lines.append("| Dataset | Task | Threshold | F1 | F1@0.5 | Precision | Recall | Accuracy |\n")
-lines.append("| ------- | ---- | ---------:| ---:| ------:| ---------:| ------:| --------:|\n")
+lines.append("| Dataset | Task | Threshold | F1 | F1@0.5 | Precision | Recall | Accuracy | AUC |\n")
+lines.append("| ------- | ---- | ---------:| ---:| ------:| ---------:| ------:| --------:| ---:|\n")
 
 for (dataset, task), group in sorted(groups.items()):
     f1_m, f1_s = mean_std([r["f1"] for r in group])
@@ -392,13 +408,14 @@ for (dataset, task), group in sorted(groups.items()):
     p_m, p_s = mean_std([r.get("precision") for r in group])
     r_m, r_s = mean_std([r["recall"] for r in group])
     a_m, a_s = mean_std([r["accuracy"] for r in group])
+    auc_m, auc_s = mean_std([r.get("auc") for r in group])
     thr_m, thr_s = mean_std([r.get("threshold") for r in group])
 
     thr_str = fmt(thr_m, thr_s)
     lines.append(
         f"| {dataset} | {task} | {thr_str}"
         f" | {fmt(f1_m, f1_s)} | {fmt(f1d_m, f1d_s)}"
-        f" | {fmt(p_m, p_s)} | {fmt(r_m, r_s)} | {fmt(a_m, a_s)} |\n"
+        f" | {fmt(p_m, p_s)} | {fmt(r_m, r_s)} | {fmt(a_m, a_s)} | {fmt(auc_m, auc_s)} |\n"
     )
 
 lines.append("\n## Timing (seconds, mean ± std)\n\n")
@@ -418,16 +435,17 @@ for (dataset, task), group in sorted(groups.items()):
     )
 
 lines.append("\n## Per-run Detail\n\n")
-lines.append("| Dataset | Run | Task | Threshold | F1 | F1@0.5 | Precision | Recall | Accuracy |\n")
-lines.append("| ------- | ---:| ---- | ---------:| ---:| ------:| ---------:| ------:| --------:|\n")
+lines.append("| Dataset | Run | Task | Threshold | F1 | F1@0.5 | Precision | Recall | Accuracy | AUC |\n")
+lines.append("| ------- | ---:| ---- | ---------:| ---:| ------:| ---------:| ------:| --------:| ---:|\n")
 for r in sorted(rows, key=lambda x: (x["dataset"], x.get("run", 0), x["task"])):
     p_str   = "-" if r.get("precision")  is None else f"{r['precision']:.4f}"
     thr_str = "-" if r.get("threshold")  is None else f"{r['threshold']:.3f}"
+    auc_str = "-" if r.get("auc") is None else f"{r['auc']:.4f}"
     f1d_str = "-" if r.get("f1_default") is None else f"{r['f1_default']:.4f}"
     lines.append(
         f"| {r['dataset']} | {r.get('run', '-')} | {r['task']} | {thr_str}"
         f" | {r['f1']:.4f} | {f1d_str} | {p_str} | {r['recall']:.4f}"
-        f" | {r['accuracy']:.4f} |\n"
+        f" | {r['accuracy']:.4f} | {auc_str} |\n"
     )
 
 aggregate_md.write_text("".join(lines), encoding="utf-8")
